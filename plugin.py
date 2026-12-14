@@ -43,7 +43,10 @@ the core-path semantics explicitly: ``vectors="embed", on_embed_failure="drop"``
 """
 
 import asyncio
+import base64
+import binascii
 import json
+import mimetypes
 import os
 from typing import Any
 
@@ -52,12 +55,14 @@ from cat.looking_glass.models import AgenticWorkflowTask
 from cat.rabbit_hole.chunks import FOLDER, owner_folder, source_id
 from cat.rabbit_hole.diagnosis import Finding
 from cat.rabbit_hole.phases import IngestionSource
+from cat.services.factory.embedder import embedding_size
 from cat.services.memory.models import PointStruct, VectorMemoryType
 
 from .ingestion import (
     build_image_points,
     collect_document_images,
     delete_source_image_files,
+    image_file_name,
     is_multimodal_embedder_active,
     strip_image_payload,
 )
@@ -167,8 +172,9 @@ def _has_image_payload(value: Any) -> bool:
 async def _read_image_entries(cat, source: IngestionSource) -> list[dict] | None:
     """Read the ``images`` entries of the stored ``.rabbithole/<sha>.json`` payload.
 
-    Returns ``None`` when the payload is absent; never calls ``read_chunks`` and
-    never reads the image bytes.
+    Returns ``None`` when the payload is absent; never calls ``read_chunks``.
+    The image bytes (``.imgN`` files and any ``image_base64`` entry) are read
+    separately by the integrity checks.
     """
     folder = owner_folder(source.agent_id, source.chat_id)
     path = os.path.join(FOLDER, f"{source_id(source.name)}.json")
@@ -194,6 +200,167 @@ async def _image_points(cat, source: IngestionSource) -> list[Any]:
     return list(points or [])
 
 
+_IMAGE_MAGIC: dict[str, tuple[bytes, ...]] = {
+    "image/png": (b"\x89PNG",),
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/jpg": (b"\xff\xd8\xff",),
+    "image/gif": (b"GIF87a", b"GIF89a"),
+    "image/bmp": (b"BM",),
+    "image/tiff": (b"II*\x00", b"MM\x00*"),
+}
+
+
+def _mime_matches_magic(data: bytes, mime_type: str | None) -> bool:
+    """Whether ``data`` starts with the signature expected for ``mime_type``.
+
+    Unknown or missing mime types are not checked (returns ``True``) to avoid
+    false positives on formats without a known signature.
+    """
+    if not mime_type:
+        return True
+    mime = mime_type.split(";", 1)[0].strip().lower()
+    if mime == "image/webp":
+        return len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP"
+    signatures = _IMAGE_MAGIC.get(mime)
+    if signatures is None:
+        return True
+    return any(data.startswith(signature) for signature in signatures)
+
+
+def _validate_image_bytes(data: bytes, mime_type: str | None) -> str | None:
+    """Return a reason when image bytes are undecodable, else ``None``."""
+    if not data:
+        return "zero bytes"
+    if not _mime_matches_magic(data, mime_type):
+        return f"magic bytes do not match {mime_type}"
+    return None
+
+
+def _decode_base64_image(value: Any) -> bytes | None:
+    """Decode an ``image_base64`` entry, returning ``None`` when invalid or empty."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError, TypeError):
+        return None
+    return data or None
+
+
+async def _file_exists(cat, filename: str, folder: str) -> bool | None:
+    """Check a file in the owner folder when the file manager supports it.
+
+    Returns ``None`` when the file manager does not expose ``file_exists`` so
+    the identity check degrades to the checks that do not need it.
+    """
+    file_exists = getattr(cat.file_manager, "file_exists", None)
+    if not callable(file_exists):
+        return None
+    return bool(await asyncio.to_thread(file_exists, filename, folder))
+
+
+def _vector_length(vector: Any) -> int | None:
+    """Length of a point vector, handling named-vector dicts."""
+    if isinstance(vector, dict):
+        lengths = [
+            len(value) for value in vector.values()
+            if isinstance(value, (list, tuple))
+        ]
+        return lengths[0] if lengths else None
+    if isinstance(vector, (list, tuple)):
+        return len(vector)
+    return None
+
+
+async def _diagnose_image_bytes(
+    cat,
+    source: IngestionSource,
+    images: list[dict],
+    folder: str,
+) -> tuple[int, dict[int, bytes]]:
+    """Validate the stored image bytes and return ``(undecodable_count, bytes_by_index)``.
+
+    Checks both the ``.rabbithole/<sha>.imgN`` files and any ``image_base64``
+    entry present in the ``.json`` images list: invalid base64, zero bytes and
+    magic bytes contradicting ``image_mime_type`` are undecodable.
+    """
+    undecodable = 0
+    bytes_by_index: dict[int, bytes] = {}
+    for index, entry in enumerate(images):
+        entry = entry if isinstance(entry, dict) else {}
+        mime_type = entry.get("image_mime_type")
+        img_path = os.path.join(FOLDER, f"{source_id(source.name)}.img{index}")
+        raw = await asyncio.to_thread(cat.file_manager.read_file, img_path, folder)
+        if raw is not None:
+            bytes_by_index[index] = raw
+            if _validate_image_bytes(raw, mime_type) is not None:
+                undecodable += 1
+        if "image_base64" in entry:
+            data = _decode_base64_image(entry.get("image_base64"))
+            if data is None:
+                undecodable += 1
+            else:
+                if index not in bytes_by_index:
+                    bytes_by_index[index] = data
+                if _validate_image_bytes(data, mime_type) is not None:
+                    undecodable += 1
+    return undecodable, bytes_by_index
+
+
+async def _diagnose_image_orphans(
+    cat,
+    source: IngestionSource,
+    images: list[dict],
+    points: list[Any],
+    image_bytes_by_index: dict[int, bytes],
+    folder: str,
+) -> int:
+    """Count identity mismatches between stored images and image points.
+
+    A count deficit is owned by ``multimodal.image_points_missing``, so this
+    check only runs when the point count is not below the image count. It
+    verifies that every image point has a non-empty ``metadata.image_file``
+    that exists in the file manager, that every ``.imgN`` file exists, that
+    each image's deterministic saved file name (derived from its bytes and mime
+    type; the source name for an image source) is referenced by a point, and
+    that there are no extra image points beyond the image entries. Existence
+    checks are skipped when the file manager does not expose ``file_exists``.
+    """
+    if len(points) < len(images):
+        return 0
+    orphan = 0
+    point_files: list[str] = []
+    for point in points:
+        metadata = (point.payload or {}).get("metadata") or {}
+        image_file = metadata.get("image_file")
+        if not isinstance(image_file, str) or not image_file:
+            orphan += 1
+            continue
+        point_files.append(image_file)
+        if await _file_exists(cat, image_file, folder) is False:
+            orphan += 1
+    point_file_set = set(point_files)
+    if len(points) > len(images):
+        orphan += len(points) - len(images)
+    is_image_source = (mimetypes.guess_type(source.name)[0] or "").startswith("image/")
+    for index, entry in enumerate(images):
+        entry = entry if isinstance(entry, dict) else {}
+        img_path = os.path.join(FOLDER, f"{source_id(source.name)}.img{index}")
+        if await _file_exists(cat, img_path, folder) is False:
+            orphan += 1
+        data = image_bytes_by_index.get(index)
+        if data is None:
+            continue
+        if is_image_source:
+            expected = source.name
+        else:
+            mime_type = entry.get("image_mime_type") or "image/jpeg"
+            expected = image_file_name(source.name, index, mime_type, data)
+        if expected not in point_file_set:
+            orphan += 1
+    return orphan
+
+
 @hook(priority=0)
 async def rabbithole_diagnoses_ingestion(
     findings: list[Finding],
@@ -205,8 +372,9 @@ async def rabbithole_diagnoses_ingestion(
 
     Fired by the core phases during a doctor run. No-op when the active embedder
     is not multimodal or the phase is not one of the image-producing phases.
-    Read-only: reads the stored ``.rabbithole/<sha>.json`` payload and the
-    source's image points, never writes, embeds or deletes anything.
+    Read-only: reads the stored ``.rabbithole/<sha>.json`` payload, the
+    ``.imgN`` image bytes and the source's image points, never writes, embeds
+    or deletes anything.
     """
     if not await is_multimodal_embedder_active(cat):
         return findings
@@ -218,17 +386,47 @@ async def rabbithole_diagnoses_ingestion(
         return findings
     points = await _image_points(cat, source)
     extra: list[Finding] = []
+    folder = owner_folder(source.agent_id, source.chat_id)
+    image_entries = images or []
 
-    if images and len(points) < len(images):
+    if image_entries and len(points) < len(image_entries):
         extra.append(Finding(
             code="multimodal.image_points_missing",
             severity="warning",
             detail=(
-                f"The source {source.name} has {len(images)} image(s) but "
+                f"The source {source.name} has {len(image_entries)} image(s) but "
                 f"{len(points)} image point(s)"
             ),
             count=len(points),
-            expected=len(images),
+            expected=len(image_entries),
+        ))
+
+    undecodable, image_bytes_by_index = await _diagnose_image_bytes(
+        cat, source, image_entries, folder
+    )
+    if undecodable:
+        extra.append(Finding(
+            code="multimodal.image_undecodable",
+            severity="error",
+            detail=(
+                f"{undecodable} stored image artifact(s) for the source "
+                f"{source.name} are undecodable or have a mime mismatch"
+            ),
+            count=undecodable,
+        ))
+
+    orphans = await _diagnose_image_orphans(
+        cat, source, image_entries, points, image_bytes_by_index, folder
+    )
+    if orphans:
+        extra.append(Finding(
+            code="multimodal.image_orphans",
+            severity="warning",
+            detail=(
+                f"{orphans} image artifact(s) for the source {source.name} "
+                "do not match the stored image points"
+            ),
+            count=orphans,
         ))
 
     if phase_id == "embedding":
@@ -240,6 +438,15 @@ async def rabbithole_diagnoses_ingestion(
                 detail=(
                     f"{deferred} image point(s) for the source {source.name} "
                     "have an empty vector"
+                ),
+                count=deferred,
+            ))
+            extra.append(Finding(
+                code="multimodal.image_embed_failed",
+                severity="error",
+                detail=(
+                    f"{deferred} image point(s) for the source {source.name} "
+                    "have a None or empty vector"
                 ),
                 count=deferred,
             ))
@@ -257,5 +464,23 @@ async def rabbithole_diagnoses_ingestion(
                 ),
                 count=leaked,
             ))
+        non_empty_vectors = [point.vector for point in points if point.vector]
+        if non_empty_vectors:
+            size = await embedding_size(await cat.lizard.embedder())
+            mismatched = sum(
+                1 for vector in non_empty_vectors
+                if _vector_length(vector) not in (None, size)
+            )
+            if mismatched:
+                extra.append(Finding(
+                    code="multimodal.image_dim_mismatch",
+                    severity="error",
+                    detail=(
+                        f"{mismatched} image point(s) for the source {source.name} "
+                        f"have a vector length different from the embedder size {size}"
+                    ),
+                    count=mismatched,
+                    expected=size,
+                ))
 
     return [*findings, *extra]
