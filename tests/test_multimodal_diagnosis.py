@@ -1,4 +1,4 @@
-"""Standalone regression suite for the multimodal ingestion diagnostic hook (todo 18).
+"""Standalone regression suite for the multimodal ingestion diagnostic hook.
 
 Covers the read-only image diagnostics contributed by
 ``rabbithole_diagnoses_ingestion``:
@@ -7,8 +7,17 @@ Covers the read-only image diagnostics contributed by
   lists more images than the source's image points;
 - ``multimodal.image_vector_deferred`` (warning): an image point carries an empty or
   ``None`` vector (embedding phase only);
+- ``multimodal.image_embed_failed`` (error): an image point carries a ``None`` or
+  empty vector (embedding phase only);
 - ``multimodal.image_payload_leak`` (error): an image point metadata carries
   ``image_base64`` at any depth (embedding phase only);
+- ``multimodal.image_undecodable`` (error): invalid/empty ``image_base64``, zero-byte
+  ``.imgN`` or magic bytes contradicting ``image_mime_type``;
+- ``multimodal.image_dim_mismatch`` (error): an image vector length differs from the
+  active embedder size (embedding phase only);
+- ``multimodal.image_orphans`` (warning): a point's ``image_file`` is missing or does
+  not exist, a ``.imgN`` file is missing, a deterministic saved file name is not
+  referenced, or there are extra image points;
 - a non-multimodal embedder is a no-op (incoming findings returned unchanged, no reads);
 - the hook signature/registration (``findings, source, phase_id, cat``);
 - read-only: no writes, no ``read_chunks``, no ``save_file``, no ``embed_images``.
@@ -116,11 +125,16 @@ if __name__ == "__main__":
         def __init__(self, files):
             self.files = files
             self.read_calls = []
+            self.exists_calls = []
             self.writes = []
 
         def read_file(self, remote_filename, remote_root_dir=None):
             self.read_calls.append((remote_root_dir, remote_filename))
             return self.files.get((remote_root_dir, remote_filename))
+
+        def file_exists(self, remote_filename, remote_root_dir=None):
+            self.exists_calls.append((remote_root_dir, remote_filename))
+            return (remote_root_dir, remote_filename) in self.files
 
         def write_file(self, *args, **kwargs):
             self.writes.append(("write_file", args, kwargs))
@@ -172,13 +186,23 @@ if __name__ == "__main__":
     def _source(name="doc.pdf", chat_id=None):
         return IngestionSource("agent", chat_id, name)
 
-    def _files_for(source, images):
+    def _png(tag):
+        return b"\x89PNG\r\n\x1a\n" + tag.encode()
+
+    def _files_for(source, images, image_bytes=None, extra_files=None):
         folder = owner_folder(source.agent_id, source.chat_id)
         sha = source_id(source.name)
         payload = {"docs": [], "images": images}
-        return {
+        files = {
             (folder, os.path.join(FOLDER, f"{sha}.json")): json.dumps(payload).encode(),
         }
+        if image_bytes:
+            for index, data in enumerate(image_bytes):
+                if data is not None:
+                    files[(folder, os.path.join(FOLDER, f"{sha}.img{index}"))] = data
+        if extra_files:
+            files.update(extra_files)
+        return files
 
     def _image_point(vector, metadata=None, point_id="p1"):
         meta = {
@@ -197,6 +221,25 @@ if __name__ == "__main__":
     def _images(count):
         return [{"image_mime_type": "image/png"} for _ in range(count)]
 
+    def _valid_fixture(source, count=2):
+        """Build a consistent source: valid PNGs, .imgN files, saved files and points."""
+        folder = owner_folder(source.agent_id, source.chat_id)
+        images = _images(count)
+        image_bytes = [_png(f"image-{index}") for index in range(count)]
+        files = _files_for(source, images, image_bytes)
+        points = []
+        for index, data in enumerate(image_bytes):
+            name = ingestion.image_file_name(source.name, index, "image/png", data)
+            files[(folder, name)] = data
+            points.append(
+                _image_point(
+                    [0.1 * (index + 1)] * 4,
+                    metadata={"source": source.name, "image_file": name},
+                    point_id=f"p{index + 1}",
+                )
+            )
+        return files, points
+
     async def _run_hook(cat, source, phase_id, findings=None):
         return await plugin.rabbithole_diagnoses_ingestion.function(
             [] if findings is None else findings, source, phase_id, cat
@@ -213,11 +256,7 @@ if __name__ == "__main__":
 
     async def test_clean_multimodal_no_findings():
         source = _source()
-        files = _files_for(source, _images(2))
-        points = [
-            _image_point([0.1] * 4, point_id="p1"),
-            _image_point([0.2] * 4, point_id="p2"),
-        ]
+        files, points = _valid_fixture(source, 2)
         cat = FakeCat(files, points)
         sentinel = Finding(code="sentinel.code", severity="info", detail="keep me")
 
@@ -239,8 +278,8 @@ if __name__ == "__main__":
 
     async def test_image_points_missing():
         source = _source()
-        files = _files_for(source, _images(2))
-        points = [_image_point([0.1] * 4, point_id="p1")]
+        files, points = _valid_fixture(source, 2)
+        points = points[:1]
         cat = FakeCat(files, points)
 
         parsing = await _run_hook(cat, source, "parsing_chunking")
@@ -263,43 +302,35 @@ if __name__ == "__main__":
 
     async def test_image_vector_deferred():
         source = _source()
-        files = _files_for(source, _images(3))
-        points = [
-            _image_point({}, point_id="p1"),
-            _image_point(None, point_id="p2"),
-            _image_point([], point_id="p3"),
-        ]
+        files, points = _valid_fixture(source, 3)
+        points[0].vector = {}
+        points[1].vector = None
+        points[2].vector = []
         cat = FakeCat(files, points)
 
         embedding = await _run_hook(cat, source, "embedding")
         parsing = await _run_hook(cat, source, "parsing_chunking")
 
-        assert [f.code for f in embedding] == ["multimodal.image_vector_deferred"], embedding
-        finding = embedding[0]
-        assert finding.severity == "warning", finding
-        assert finding.count == 3, finding
-        assert "doc.pdf" in finding.detail, finding.detail
-        # Deferred vectors are an embedding-phase finding only.
+        assert [f.code for f in embedding] == [
+            "multimodal.image_vector_deferred",
+            "multimodal.image_embed_failed",
+        ], embedding
+        deferred, failed = embedding
+        assert deferred.severity == "warning", deferred
+        assert deferred.count == 3, deferred
+        assert "doc.pdf" in deferred.detail, deferred.detail
+        assert failed.severity == "error", failed
+        assert failed.count == 3, failed
+        assert "doc.pdf" in failed.detail, failed.detail
+        # Deferred/failed vectors are embedding-phase findings only.
         assert parsing == [], parsing
 
     async def test_image_payload_leak():
         source = _source()
-        files = _files_for(source, _images(2))
-        points = [
-            _image_point(
-                [0.1] * 4,
-                metadata={"image_base64": "aGVsbG8="},
-                point_id="p1",
-            ),
-            _image_point(
-                [0.2] * 4,
-                metadata={
-                    "source_chunks": [
-                        {"text": "a", "metadata": {"image_base64": "dHdv"}},
-                    ],
-                },
-                point_id="p2",
-            ),
+        files, points = _valid_fixture(source, 2)
+        points[0].payload["metadata"]["image_base64"] = "aGVsbG8="
+        points[1].payload["metadata"]["source_chunks"] = [
+            {"text": "a", "metadata": {"image_base64": "dHdv"}},
         ]
         cat = FakeCat(files, points)
 
@@ -313,6 +344,148 @@ if __name__ == "__main__":
         assert "doc.pdf" in finding.detail, finding.detail
         # Payload leaks are an embedding-phase finding only.
         assert parsing == [], parsing
+
+    async def test_image_undecodable_invalid_base64():
+        source = _source()
+        files, points = _valid_fixture(source, 1)
+        folder = owner_folder(source.agent_id, source.chat_id)
+        sha = source_id(source.name)
+        json_key = (folder, os.path.join(FOLDER, f"{sha}.json"))
+        payload = json.loads(files[json_key])
+        payload["images"][0]["image_base64"] = "!!!not-base64!!!"
+        files[json_key] = json.dumps(payload).encode()
+        cat = FakeCat(files, points)
+
+        parsing = await _run_hook(cat, source, "parsing_chunking")
+        embedding = await _run_hook(cat, source, "embedding")
+
+        for findings in (parsing, embedding):
+            assert [f.code for f in findings] == ["multimodal.image_undecodable"], findings
+            finding = findings[0]
+            assert finding.severity == "error", finding
+            assert finding.count == 1, finding
+            assert "doc.pdf" in finding.detail, finding.detail
+
+    async def test_image_undecodable_zero_bytes_and_mime_mismatch():
+        source = _source()
+        folder = owner_folder(source.agent_id, source.chat_id)
+        images = _images(1)
+
+        # Zero-byte .imgN file.
+        files = _files_for(source, images, [b""])
+        name = ingestion.image_file_name(source.name, 0, "image/png", b"")
+        files[(folder, name)] = b""
+        points = [
+            _image_point(
+                [0.1] * 4,
+                metadata={"source": source.name, "image_file": name},
+                point_id="p1",
+            )
+        ]
+        cat = FakeCat(files, points)
+        findings = await _run_hook(cat, source, "embedding")
+        assert [f.code for f in findings] == ["multimodal.image_undecodable"], findings
+        assert findings[0].severity == "error", findings[0]
+        assert findings[0].count == 1, findings[0]
+
+        # JPEG magic bytes declared as image/png.
+        jpeg = b"\xff\xd8\xff\xe0" + b"jpeg"
+        files = _files_for(source, images, [jpeg])
+        name = ingestion.image_file_name(source.name, 0, "image/png", jpeg)
+        files[(folder, name)] = jpeg
+        points = [
+            _image_point(
+                [0.1] * 4,
+                metadata={"source": source.name, "image_file": name},
+                point_id="p1",
+            )
+        ]
+        cat = FakeCat(files, points)
+        findings = await _run_hook(cat, source, "embedding")
+        assert [f.code for f in findings] == ["multimodal.image_undecodable"], findings
+        assert findings[0].severity == "error", findings[0]
+        assert findings[0].count == 1, findings[0]
+
+    async def test_image_dim_mismatch():
+        source = _source()
+        files, points = _valid_fixture(source, 2)
+        points[1].vector = [0.2] * 7
+        cat = FakeCat(files, points)
+
+        embedding = await _run_hook(cat, source, "embedding")
+        parsing = await _run_hook(cat, source, "parsing_chunking")
+
+        assert [f.code for f in embedding] == ["multimodal.image_dim_mismatch"], embedding
+        finding = embedding[0]
+        assert finding.severity == "error", finding
+        assert finding.count == 1, finding
+        assert finding.expected == 4, finding
+        assert "doc.pdf" in finding.detail, finding.detail
+        # Dimension mismatch is an embedding-phase finding only.
+        assert parsing == [], parsing
+
+    async def test_image_orphans():
+        source = _source()
+        files, points = _valid_fixture(source, 2)
+        # Point 2 references a non-existent file instead of the deterministic name.
+        points[1].payload["metadata"]["image_file"] = "doc_img_1_orphan.png"
+        cat = FakeCat(files, points)
+
+        parsing = await _run_hook(cat, source, "parsing_chunking")
+        embedding = await _run_hook(cat, source, "embedding")
+
+        for findings in (parsing, embedding):
+            assert [f.code for f in findings] == ["multimodal.image_orphans"], findings
+            finding = findings[0]
+            assert finding.severity == "warning", finding
+            assert finding.count == 2, finding
+            assert "doc.pdf" in finding.detail, finding.detail
+
+    async def test_image_orphans_missing_img_extra_point_and_empty_file():
+        source = _source()
+        folder = owner_folder(source.agent_id, source.chat_id)
+        images = _images(1)
+
+        # Missing .imgN file.
+        data = _png("only")
+        files = _files_for(source, images, None)
+        name = ingestion.image_file_name(source.name, 0, "image/png", data)
+        files[(folder, name)] = data
+        points = [
+            _image_point(
+                [0.1] * 4,
+                metadata={"source": source.name, "image_file": name},
+                point_id="p1",
+            )
+        ]
+        cat = FakeCat(files, points)
+        findings = await _run_hook(cat, source, "embedding")
+        assert [f.code for f in findings] == ["multimodal.image_orphans"], findings
+        assert findings[0].severity == "warning", findings[0]
+        assert findings[0].count == 1, findings[0]
+
+        # Extra image point beyond the stored image entries.
+        files, points = _valid_fixture(source, 1)
+        existing_name = points[0].payload["metadata"]["image_file"]
+        points.append(
+            _image_point(
+                [0.2] * 4,
+                metadata={"source": source.name, "image_file": existing_name},
+                point_id="p2",
+            )
+        )
+        cat = FakeCat(files, points)
+        findings = await _run_hook(cat, source, "embedding")
+        assert [f.code for f in findings] == ["multimodal.image_orphans"], findings
+        assert findings[0].count == 1, findings[0]
+
+        # Point with an empty image_file (and its deterministic name unreferenced).
+        files, points = _valid_fixture(source, 1)
+        points[0].payload["metadata"]["image_file"] = ""
+        cat = FakeCat(files, points)
+        findings = await _run_hook(cat, source, "embedding")
+        assert [f.code for f in findings] == ["multimodal.image_orphans"], findings
+        assert findings[0].count == 2, findings[0]
 
     async def test_non_multimodal_embedder_noop():
         source = _source()
@@ -356,8 +529,7 @@ if __name__ == "__main__":
 
     async def test_chat_scoped_uses_episodic_collection():
         source = _source(name="chat.pdf", chat_id="chat1")
-        files = _files_for(source, _images(1))
-        points = [_image_point([0.1] * 4, metadata={"source": "chat.pdf"})]
+        files, points = _valid_fixture(source, 1)
         cat = FakeCat(files, points)
 
         findings = await _run_hook(cat, source, "embedding")
@@ -367,8 +539,10 @@ if __name__ == "__main__":
             ("episodic", {"source": "chat.pdf", "image": True}, True),
         ], cat.vector_memory_handler.calls
         folder = owner_folder("agent", "chat1")
+        sha = source_id("chat.pdf")
         assert cat.file_manager.read_calls == [
-            (folder, os.path.join(FOLDER, f"{source_id('chat.pdf')}.json")),
+            (folder, os.path.join(FOLDER, f"{sha}.json")),
+            (folder, os.path.join(FOLDER, f"{sha}.img0")),
         ], cat.file_manager.read_calls
 
     async def test_parsing_chunking_no_images_skips_points():
@@ -384,14 +558,10 @@ if __name__ == "__main__":
 
     async def test_read_only_no_writes_no_read_chunks_no_save_file_no_embed_images():
         source = _source()
-        files = _files_for(source, _images(2))
-        points = [
-            _image_point(
-                {},
-                metadata={"image_base64": "aGVsbG8="},
-                point_id="p1",
-            ),
-        ]
+        files, points = _valid_fixture(source, 2)
+        points = points[:1]
+        points[0].vector = {}
+        points[0].payload["metadata"]["image_base64"] = "aGVsbG8="
         cat = FakeCat(files, points)
 
         chunk_calls = []
@@ -420,6 +590,7 @@ if __name__ == "__main__":
         assert codes == {
             "multimodal.image_points_missing",
             "multimodal.image_vector_deferred",
+            "multimodal.image_embed_failed",
             "multimodal.image_payload_leak",
         }, codes
         assert chunk_calls == [], chunk_calls
@@ -429,9 +600,10 @@ if __name__ == "__main__":
         assert cat.save_file_calls == 0, cat.save_file_calls
         assert cat.lizard._embedder.embed_images_calls == [], cat.lizard._embedder.embed_images_calls
         assert cat.lizard._embedder.embed_image_calls == [], cat.lizard._embedder.embed_image_calls
-        # Only the stored .json payload is read; image bytes are never touched.
+        # Only the stored .json payload and .imgN bytes are read; saved image
+        # files are only checked for existence, never read.
         assert all(
-            remote_filename.endswith(".json")
+            remote_filename.endswith(".json") or ".img" in remote_filename
             for _, remote_filename in cat.file_manager.read_calls
         ), cat.file_manager.read_calls
         assert all(
@@ -480,10 +652,35 @@ if __name__ == "__main__":
         print("vector store calls:", cat.vector_memory_handler.calls)
         return 0
 
+    async def show_invalid_base64():
+        source = _source()
+        files, points = _valid_fixture(source, 1)
+        folder = owner_folder(source.agent_id, source.chat_id)
+        sha = source_id(source.name)
+        json_key = (folder, os.path.join(FOLDER, f"{sha}.json"))
+        payload = json.loads(files[json_key])
+        payload["images"][0]["image_base64"] = "!!!not-base64!!!"
+        files[json_key] = json.dumps(payload).encode()
+        cat = FakeCat(files, points)
+        findings = await _run_hook(cat, source, "embedding")
+        for finding in findings:
+            print(
+                f"{finding.severity.upper()} {finding.code}: {finding.detail} "
+                f"(count={finding.count})"
+            )
+        assert [f.code for f in findings] == ["multimodal.image_undecodable"], findings
+        assert findings[0].severity == "error", findings[0]
+        assert cat.file_manager.writes == [], cat.file_manager.writes
+        assert cat.vector_memory_handler.writes == [], cat.vector_memory_handler.writes
+        print("PASS: invalid base64 yields multimodal.image_undecodable")
+        return 0
+
     if "--case" in sys.argv:
         case = sys.argv[sys.argv.index("--case") + 1]
         if case == "non-multimodal":
             sys.exit(asyncio.run(show_non_multimodal()))
+        if case == "invalid-base64":
+            sys.exit(asyncio.run(show_invalid_base64()))
         raise SystemExit(f"unknown case: {case}")
 
     sys.exit(1 if asyncio.run(run_all()) else 0)

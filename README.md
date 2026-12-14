@@ -41,15 +41,19 @@ Two caps bound one turn: at most **5 images** (`MAX_IMAGES_PER_TURN`) and **5 Mi
 
 <h2>🩺 Diagnostics</h2>
 
-`rabbithole_diagnoses_ingestion(findings, source, phase_id, cat)` is the optional diagnostic hook fired by the core ingestion phases during a read-only doctor run. It is a no-op when the active embedder is not multimodal or when `phase_id` is not `parsing_chunking`/`embedding`; otherwise it reads the stored `.rabbithole/<sha>.json` payload and the source's image points (`metadata={"source": ..., "image": True}`) and appends findings to the incoming list:
+`rabbithole_diagnoses_ingestion(findings, source, phase_id, cat)` is the optional diagnostic hook fired by the core ingestion phases during a read-only doctor run. It is a no-op when the active embedder is not multimodal or when `phase_id` is not `parsing_chunking`/`embedding`; otherwise it reads the stored `.rabbithole/<sha>.json` payload, the `.imgN` image bytes and the source's image points (`metadata={"source": ..., "image": True}`) and appends findings to the incoming list:
 
 | Code | Severity | Phase | Signal |
 | --- | --- | --- | --- |
 | `multimodal.image_points_missing` | warning | `parsing_chunking`, `embedding` | the `.json` image entries exceed the source's image points |
 | `multimodal.image_vector_deferred` | warning | `embedding` | an image point has an empty/`None` vector |
+| `multimodal.image_embed_failed` | error | `embedding` | an image point has a `None` or empty vector |
 | `multimodal.image_payload_leak` | error | `embedding` | an image point metadata carries `image_base64` at any depth |
+| `multimodal.image_undecodable` | error | `parsing_chunking`, `embedding` | invalid/empty `image_base64`, zero-byte `.imgN`, or magic bytes contradicting `image_mime_type` |
+| `multimodal.image_dim_mismatch` | error | `embedding` | an image vector length differs from the active embedder size |
+| `multimodal.image_orphans` | warning | `parsing_chunking`, `embedding` | a point's `image_file` is missing or does not exist, a `.imgN` file is missing, a deterministic saved file name is not referenced, or there are extra image points |
 
-The hook is strictly read-only: it never writes files or points, never calls `read_chunks`, `save_file` or `embed_images`, and never embeds or deletes anything.
+The hook is strictly read-only: it reads the stored `.rabbithole/<sha>.json` payload, the `.imgN` image bytes and the source's image points (and checks file existence when the file manager supports it); it never writes files or points, never calls `read_chunks`, `save_file` or `embed_images`, and never embeds or deletes anything.
 
 <h2>🤝 Integration with the efficient ingestion engine (EffING)</h2>
 
