@@ -53,7 +53,7 @@ Two caps bound one turn: at most **5 images** (`MAX_IMAGES_PER_TURN`) and **5 Mi
 | `multimodal.image_dim_mismatch` | error | `embedding` | an image vector length differs from the active embedder size |
 | `multimodal.image_orphans` | warning | `parsing_chunking`, `embedding` | a point's `image_file` is missing or does not exist, a `.imgN` file is missing, a deterministic saved file name is not referenced, or there are extra image points |
 
-The hook is strictly read-only: it reads the stored `.rabbithole/<sha>.json` payload, the `.imgN` image bytes and the source's image points (and checks file existence when the file manager supports it); it never writes files or points, never calls `read_chunks`, `save_file` or `embed_images`, and never embeds or deletes anything.
+The hook is strictly read-only: it reads the stored `.rabbithole/<sha>.json` payload, the `.imgN` image bytes and the source's image points (and checks file existence when the file manager supports it); it never writes files or points, never calls `read_chunks`, `save_file` or `embed_images`, and never embeds or deletes anything. These codes are the `multimodal.*` family of the extended doctor catalog (v1.1).
 
 <h2>🤝 Integration with the efficient ingestion engine (EffING)</h2>
 
