@@ -406,6 +406,27 @@ if __name__ == "__main__":
         assert findings[0].severity == "error", findings[0]
         assert findings[0].count == 1, findings[0]
 
+    async def test_image_undecodable_dedupes_same_index():
+        source = _source()
+        files, points = _valid_fixture(source, 1)
+        folder = owner_folder(source.agent_id, source.chat_id)
+        sha = source_id(source.name)
+        json_key = (folder, os.path.join(FOLDER, f"{sha}.json"))
+        payload = json.loads(files[json_key])
+        payload["images"][0]["image_base64"] = "!!!not-base64!!!"
+        files[json_key] = json.dumps(payload).encode()
+        # Both the .img0 bytes and the image_base64 entry are invalid for index 0.
+        files[(folder, os.path.join(FOLDER, f"{sha}.img0"))] = b""
+        empty_name = ingestion.image_file_name(source.name, 0, "image/png", b"")
+        files[(folder, empty_name)] = b""
+        points[0].payload["metadata"]["image_file"] = empty_name
+        cat = FakeCat(files, points)
+
+        findings = await _run_hook(cat, source, "embedding")
+
+        assert [f.code for f in findings] == ["multimodal.image_undecodable"], findings
+        assert findings[0].count == 1, findings[0]
+
     async def test_image_dim_mismatch():
         source = _source()
         files, points = _valid_fixture(source, 2)
@@ -536,7 +557,7 @@ if __name__ == "__main__":
 
         assert findings == [], findings
         assert cat.vector_memory_handler.calls == [
-            ("episodic", {"source": "chat.pdf", "image": True}, True),
+            ("episodic", {"source": "chat.pdf", "image": True, "chat_id": "chat1"}, True),
         ], cat.vector_memory_handler.calls
         folder = owner_folder("agent", "chat1")
         sha = source_id("chat.pdf")

@@ -192,9 +192,12 @@ async def _image_points(cat, source: IngestionSource) -> list[Any]:
         if source.chat_id is None
         else VectorMemoryType.EPISODIC
     )
+    metadata: dict[str, Any] = {"source": source.name, "image": True}
+    if source.chat_id is not None:
+        metadata["chat_id"] = source.chat_id
     points, _ = await cat.vector_memory_handler.get_all_tenant_points(
         collection,
-        metadata={"source": source.name, "image": True},
+        metadata=metadata,
         with_vectors=True,
     )
     return list(points or [])
@@ -284,7 +287,7 @@ async def _diagnose_image_bytes(
     entry present in the ``.json`` images list: invalid base64, zero bytes and
     magic bytes contradicting ``image_mime_type`` are undecodable.
     """
-    undecodable = 0
+    invalid_indices: set[int] = set()
     bytes_by_index: dict[int, bytes] = {}
     for index, entry in enumerate(images):
         entry = entry if isinstance(entry, dict) else {}
@@ -294,17 +297,17 @@ async def _diagnose_image_bytes(
         if raw is not None:
             bytes_by_index[index] = raw
             if _validate_image_bytes(raw, mime_type) is not None:
-                undecodable += 1
+                invalid_indices.add(index)
         if "image_base64" in entry:
             data = _decode_base64_image(entry.get("image_base64"))
             if data is None:
-                undecodable += 1
+                invalid_indices.add(index)
             else:
                 if index not in bytes_by_index:
                     bytes_by_index[index] = data
                 if _validate_image_bytes(data, mime_type) is not None:
-                    undecodable += 1
-    return undecodable, bytes_by_index
+                    invalid_indices.add(index)
+    return len(invalid_indices), bytes_by_index
 
 
 async def _diagnose_image_orphans(
