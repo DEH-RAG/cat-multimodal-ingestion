@@ -42,10 +42,16 @@ failed embed entirely vs keep it payload-only for a retry). The core hook pins
 the core-path semantics explicitly: ``vectors="embed", on_embed_failure="drop"``.
 """
 
+import asyncio
+import json
 import os
+from typing import Any
 
 from cat import hook
 from cat.looking_glass.models import AgenticWorkflowTask
+from cat.rabbit_hole.chunks import FOLDER, owner_folder, source_id
+from cat.rabbit_hole.diagnosis import Finding
+from cat.rabbit_hole.phases import IngestionSource
 from cat.services.memory.models import PointStruct, VectorMemoryType
 
 from .ingestion import (
@@ -145,3 +151,111 @@ async def before_agentic_workflow(task: AgenticWorkflowTask, cat) -> AgenticWork
         embedder = await cat.embedder()
         task.images = await build_recalled_images(cat, embedder)
     return task
+
+
+def _has_image_payload(value: Any) -> bool:
+    """Whether ``value`` contains an ``image_base64`` key at any depth."""
+    if isinstance(value, dict):
+        if "image_base64" in value:
+            return True
+        return any(_has_image_payload(item) for item in value.values())
+    if isinstance(value, list):
+        return any(_has_image_payload(item) for item in value)
+    return False
+
+
+async def _read_image_entries(cat, source: IngestionSource) -> list[dict] | None:
+    """Read the ``images`` entries of the stored ``.rabbithole/<sha>.json`` payload.
+
+    Returns ``None`` when the payload is absent; never calls ``read_chunks`` and
+    never reads the image bytes.
+    """
+    folder = owner_folder(source.agent_id, source.chat_id)
+    path = os.path.join(FOLDER, f"{source_id(source.name)}.json")
+    raw = await asyncio.to_thread(cat.file_manager.read_file, path, folder)
+    if raw is None:
+        return None
+    payload = json.loads(raw)
+    return list(payload.get("images") or [])
+
+
+async def _image_points(cat, source: IngestionSource) -> list[Any]:
+    """Read the source's image points from its collection, with their vectors."""
+    collection = str(
+        VectorMemoryType.DECLARATIVE
+        if source.chat_id is None
+        else VectorMemoryType.EPISODIC
+    )
+    points, _ = await cat.vector_memory_handler.get_all_tenant_points(
+        collection,
+        metadata={"source": source.name, "image": True},
+        with_vectors=True,
+    )
+    return list(points or [])
+
+
+@hook(priority=0)
+async def rabbithole_diagnoses_ingestion(
+    findings: list[Finding],
+    source: IngestionSource,
+    phase_id: str,
+    cat,
+) -> list[Finding]:
+    """Report multimodal image artifacts missing or inconsistent for a source.
+
+    Fired by the core phases during a doctor run. No-op when the active embedder
+    is not multimodal or the phase is not one of the image-producing phases.
+    Read-only: reads the stored ``.rabbithole/<sha>.json`` payload and the
+    source's image points, never writes, embeds or deletes anything.
+    """
+    if not await is_multimodal_embedder_active(cat):
+        return findings
+    if phase_id not in ("parsing_chunking", "embedding"):
+        return findings
+
+    images = await _read_image_entries(cat, source)
+    if phase_id == "parsing_chunking" and not images:
+        return findings
+    points = await _image_points(cat, source)
+    extra: list[Finding] = []
+
+    if images and len(points) < len(images):
+        extra.append(Finding(
+            code="multimodal.image_points_missing",
+            severity="warning",
+            detail=(
+                f"The source {source.name} has {len(images)} image(s) but "
+                f"{len(points)} image point(s)"
+            ),
+            count=len(points),
+            expected=len(images),
+        ))
+
+    if phase_id == "embedding":
+        deferred = sum(1 for point in points if not point.vector)
+        if deferred:
+            extra.append(Finding(
+                code="multimodal.image_vector_deferred",
+                severity="warning",
+                detail=(
+                    f"{deferred} image point(s) for the source {source.name} "
+                    "have an empty vector"
+                ),
+                count=deferred,
+            ))
+        leaked = sum(
+            1 for point in points
+            if _has_image_payload((point.payload or {}).get("metadata") or {})
+        )
+        if leaked:
+            extra.append(Finding(
+                code="multimodal.image_payload_leak",
+                severity="error",
+                detail=(
+                    f"{leaked} image point(s) for the source {source.name} "
+                    "carry image_base64 in their metadata"
+                ),
+                count=leaked,
+            ))
+
+    return [*findings, *extra]
