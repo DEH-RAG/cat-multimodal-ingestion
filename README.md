@@ -4,7 +4,7 @@
 
 <h2>🧐 What it does</h2>
 
-Every image concern the core used to keep in `RabbitHole`, `StrayCat` and the file-manager route lives here, behind four hooks:
+Every image concern the core used to keep in `RabbitHole`, `StrayCat` and the file-manager route lives here, behind five hooks:
 
 | Hook | Role |
 | --- | --- |
@@ -12,6 +12,7 @@ Every image concern the core used to keep in `RabbitHole`, `StrayCat` and the fi
 | `rabbithole_stores_image_points` | Embeds the images, saves them as files and builds their memory points |
 | `before_file_manager_file_delete` | Cascade-removes the extracted image files when a source file is deleted |
 | `before_agentic_workflow` | Attaches the recalled images to the LLM prompt on a chat turn |
+| `rabbithole_diagnoses_ingestion` | Reports missing or inconsistent image artifacts during a read-only doctor run |
 
 With the plugin disabled the core returns to upstream parity: no image collection, no image points, no image-file cascade, no image recall.
 
@@ -37,6 +38,18 @@ When a source file is deleted, the hook fires after the file is removed and **be
 On a chat turn, when the active embedder is multimodal and the LLM is vision-capable (`llm_vision_capable` hook), the image points recalled into the working memory become full LangChain content parts — `{"type": "image_url", "image_url": {"url": "<data-uri>"}}` — attached to the agentic workflow task, so the model actually sees them.
 
 Two caps bound one turn: at most **5 images** (`MAX_IMAGES_PER_TURN`) and **5 MiB** in total (`MAX_IMAGE_TOTAL_BYTES`). The mime type comes from the point metadata, sniffed with Pillow only when it is missing. The whole path is best-effort: on any failure it returns no images and the `[Image]` text placeholder already in the context keeps the turn working text-only.
+
+<h2>🩺 Diagnostics</h2>
+
+`rabbithole_diagnoses_ingestion(findings, source, phase_id, cat)` is the optional diagnostic hook fired by the core ingestion phases during a read-only doctor run. It is a no-op when the active embedder is not multimodal or when `phase_id` is not `parsing_chunking`/`embedding`; otherwise it reads the stored `.rabbithole/<sha>.json` payload and the source's image points (`metadata={"source": ..., "image": True}`) and appends findings to the incoming list:
+
+| Code | Severity | Phase | Signal |
+| --- | --- | --- | --- |
+| `multimodal.image_points_missing` | warning | `parsing_chunking`, `embedding` | the `.json` image entries exceed the source's image points |
+| `multimodal.image_vector_deferred` | warning | `embedding` | an image point has an empty/`None` vector |
+| `multimodal.image_payload_leak` | error | `embedding` | an image point metadata carries `image_base64` at any depth |
+
+The hook is strictly read-only: it never writes files or points, never calls `read_chunks`, `save_file` or `embed_images`, and never embeds or deletes anything.
 
 <h2>🤝 Integration with the efficient ingestion engine (EffING)</h2>
 
