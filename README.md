@@ -38,6 +38,8 @@ When two sources have identical bytes and the same parsing/embedding settings (t
 
 No separate multimodal phase reuse is needed: the image points and `.imgN` files are copied by the built-in phases. `tests/test_image_content_reuse.py` pins this behavior, including the stale-donor fall-through to `process`.
 
+While a worker processes a content key it holds an in-flight claim; a concurrent worker stops the phase as `busy` without processing, the source stays in flight (`processing`/`reindexing`), and the automatic resume retries it later, copying the donor's artifacts once it exists. The donor is registered before the claim is released; a failed phase releases the claim without a donor, and a stale donor is deleted so the phase processes.
+
 <h2>🗑️ Deletion cascade</h2>
 
 When a source file is deleted, the hook fires after the file is removed and **before** its memory points are — the point metadata still holds the image file names. The image points of that source are paged through and every `image_file` they reference is removed from the agent storage, so no orphan image lingers on disk.
