@@ -8,7 +8,7 @@ artifacts:
   ``rabbithole_collects_document_images`` extraction hook;
 - ``EmbeddingPhase.copy`` copies every point of the donor source, including
   the image points (``image=True``), without re-running ``embed_images`` or
-  saving new image files;
+  rebuilding image points, and saves the copy's own derived image file;
 - a stale donor image artifact (missing ``.imgN``) or a stale donor image
   point (hash mismatch) falls through to ``process`` instead of copying.
 
@@ -74,6 +74,7 @@ if __name__ == "__main__":
     plugin = importlib.util.module_from_spec(_spec)
     sys.modules["cat.plugins.cat_multimodal_ingestion"] = plugin
     _spec.loader.exec_module(plugin)
+    from cat.plugins.cat_multimodal_ingestion.ingestion import image_file_name
 
     IMAGE_BYTES = b"\x89PNG\r\n\x1a\n" + b"content-reuse-image"
     IMAGE_B64 = base64.b64encode(IMAGE_BYTES).decode()
@@ -334,9 +335,11 @@ if __name__ == "__main__":
                 assert len(harness.image_point_builds) == 1, (
                     "the duplicate must not rebuild image points"
                 )
-                assert len(harness.cat.save_file_calls) == 1, (
-                    "the duplicate must not save new image files"
-                )
+                copy_image_file = image_file_name(copy_name, 0, "image/png", IMAGE_BYTES)
+                assert harness.cat.save_file_calls == [
+                    (donor_image.payload["metadata"]["image_file"], None),
+                    (copy_image_file, None),
+                ], "the duplicate saves its own derived image file"
 
                 copy_points = await harness.points_of(copy_name)
                 copy_image_points = [
@@ -347,9 +350,15 @@ if __name__ == "__main__":
                 copy_image = copy_image_points[0]
                 assert copy_image.payload["metadata"]["source"] == copy_name
                 assert copy_image.payload["metadata"]["image"] is True
-                assert copy_image.payload["metadata"]["image_file"] == donor_image.payload["metadata"]["image_file"]
+                assert copy_image.payload["metadata"]["image_file"] == copy_image_file
+                assert copy_image.payload["metadata"]["image_file"] != donor_image.payload["metadata"]["image_file"]
+                assert copy_image.payload["page_content"] == f"[Image] {copy_name}"
                 assert copy_image.payload["metadata"]["hash"] == donor_image.payload["metadata"]["hash"]
                 assert copy_image.vector == donor_image.vector
+                assert harness.file_manager.read_file(copy_image_file, folder) == IMAGE_BYTES
+                assert harness.file_manager.read_file(
+                    donor_image.payload["metadata"]["image_file"], folder
+                ) == IMAGE_BYTES, "the donor's image file stays"
                 assert len(copy_points) == len(donor_points), (copy_points, donor_points)
                 assert {point.id for point in copy_points}.isdisjoint(
                     {point.id for point in donor_points}
@@ -364,6 +373,7 @@ if __name__ == "__main__":
                     "copy_points": len(copy_points),
                     "copy_image_points": len(copy_image_points),
                     "copy_img_bytes": len(harness.file_manager.read_file(copy_img, folder)),
+                    "copy_image_file": copy_image_file,
                 }
 
             return await _with_patches(harness, body)
