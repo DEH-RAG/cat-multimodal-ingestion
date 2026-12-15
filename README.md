@@ -29,6 +29,15 @@ An image whose embedding fails or is skipped (a `None` vector placeholder) is dr
 
 Collection, embedding and storage are gated on the active embedder being multimodal: the check resolves the embedder to its settings class through the lizard's `ServiceFactory` and asks `is_multimodal()`, falling back to an instance-level check for custom embedders not registered in the factory. The parser-payload strip is never gated: with a text embedder no image is collected, but `image_base64` is still removed from every parsed document.
 
+<h2>♻️ Content reuse</h2>
+
+When two sources have identical bytes and the same parsing/embedding settings (the source name is not part of the reuse key), the core ingestion phases copy the donor's artifacts instead of processing the duplicate again. The multimodal image artifacts are covered by that copy:
+
+- `ParsingChunkingPhase.copy` reads the donor's stored chunks and images and writes the duplicate's `.rabbithole/<sha>.json` and `.imgN` files, so the parser and the `rabbithole_collects_document_images` extraction hook do not run again;
+- `EmbeddingPhase.copy` copies every point of the donor source, including the image points (`image=True`), rewriting `source` (and `chat_id`) for the duplicate, so `embed_images` and `save_file` do not run again.
+
+No separate multimodal phase reuse is needed: the image points and `.imgN` files are copied by the built-in phases. `tests/test_image_content_reuse.py` pins this behavior, including the stale-donor fall-through to `process`.
+
 <h2>🗑️ Deletion cascade</h2>
 
 When a source file is deleted, the hook fires after the file is removed and **before** its memory points are — the point metadata still holds the image file names. The image points of that source are paged through and every `image_file` they reference is removed from the agent storage, so no orphan image lingers on disk.
