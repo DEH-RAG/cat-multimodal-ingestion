@@ -46,14 +46,23 @@ class PartialFailMultimodalEmbedder(FakeMultimodalEmbedder):
 
     Mirrors the MyPLUS vLLM embedder contract after the "skip image and continue"
     decision: a failed image yields a ``None`` placeholder in the aligned
-    ``embed_images`` result list.
+    ``embed_images`` result list. The first embedded image fails (the plugin
+    embeds images one at a time, so each ``embed_images`` call carries one
+    image).
     """
+
+    def __init__(self):
+        self.embedded = 0
 
     def embed_image(self, image):
         return None
 
     def embed_images(self, images):
-        return [None if i == 0 else [0.1] * 4 for i in range(len(images))]
+        vectors = []
+        for _ in images:
+            self.embedded += 1
+            vectors.append(None if self.embedded == 1 else [0.1] * 4)
+        return vectors
 
 
 class FakeTextEmbedder:

@@ -120,17 +120,64 @@ def strip_image_payload(docs: list[Document]) -> None:
         _strip_image_payload(doc.metadata)
 
 
+def image_stem(source: str) -> str:
+    """The sanitized stem of a source name used for its derived image files."""
+    stem = os.path.splitext(os.path.basename(source))[0]
+    return re.sub(r"[^a-zA-Z0-9._-]", "_", stem).strip("._") or "image"
+
+
 def image_file_name(source: str, index: int, mime_type: str, image_bytes: bytes) -> str:
     """Deterministic, unique file name for an extracted image.
 
     The stem comes from the source file name so the association between an
     image and the document it was extracted from is recoverable by name.
     """
-    stem = os.path.splitext(os.path.basename(source))[0]
-    stem = re.sub(r"[^a-zA-Z0-9._-]", "_", stem).strip("._") or "image"
     ext = mimetypes.guess_extension(mime_type or "") or ".png"
     digest = hashlib.sha256(image_bytes).hexdigest()[:8]
-    return f"{stem}_img_{index}_{digest}{ext}"
+    return f"{image_stem(source)}_img_{index}_{digest}{ext}"
+
+
+def derived_image_file_pattern(source: str) -> re.Pattern:
+    """The regex of the derived image file names of ``source`` (``<stem>_img_<index>_<digest>.<ext>``)."""
+    return re.compile(rf"^{re.escape(image_stem(source))}_img_\d+_[0-9a-f]{{8}}\.[A-Za-z0-9]+$")
+
+
+def _entry_image_bytes(cat, source: str, chat_id: str | None, index: int, entry) -> bytes:
+    """The bytes of one image entry: ``image_bytes``/``image_base64`` when present, else one read from ``.rabbithole``."""
+    if isinstance(entry, dict):
+        data = entry.get("image_bytes")
+        if data is not None:
+            return data
+        encoded = entry.get("image_base64")
+        if encoded:
+            return base64.b64decode(encoded)
+    from cat.rabbit_hole.chunks import read_image_bytes
+
+    data = read_image_bytes(cat.file_manager, cat.agent_key, chat_id, source, index)
+    if data is None:
+        raise FileNotFoundError(f"The image {index} of {source} is missing")
+    return data
+
+
+async def delete_source_storage_images(cat, path: str, source_name: str) -> None:
+    """Remove orphaned derived image files of ``source_name`` from the owner storage folder.
+
+    Scans the folder for files matching the source's derived image naming pattern
+    (``<stem>_img_<index>_<digest>.<ext>``) and removes only those: the source file,
+    unrelated sources and the ``.rabbithole`` artifacts are never touched.
+    """
+    list_files = getattr(cat.file_manager, "list_files", None)
+    if not callable(list_files):
+        return
+    pattern = derived_image_file_pattern(source_name)
+    files = await asyncio.to_thread(list_files, path)
+    for entry in files or []:
+        name = getattr(entry, "name", None)
+        if not isinstance(name, str):
+            continue
+        basename = os.path.basename(name)
+        if pattern.match(basename):
+            cat.file_manager.remove_file(os.path.join(path, basename))
 
 
 async def delete_source_image_files(cat, collection_id: str, path: str, source_name: str) -> None:
@@ -189,12 +236,17 @@ async def build_image_points(
 
     Called by the core ``RabbitHole.store_documents`` through the
     ``rabbithole_stores_image_points`` hook; the core appends the returned
-    points to the same collection as the text chunks.
+    points to the same collection as the text chunks. Images are processed one
+    at a time: an entry may carry ``image_bytes``/``image_base64`` (non-PDF
+    path) or be a reference entry whose bytes are read from ``.rabbithole`` via
+    ``chunks.read_image_bytes`` (streaming PDF path). Each image is embedded in
+    its own one-image ``embed_images([bytes])`` call, saved as its derived
+    ``image_file`` and released before the next one.
 
     Args:
         cat: The CheshireCat (agent-scoped) that owns the embedder and storage.
-        images: Collected images (``image_base64`` / ``image_bytes`` /
-            ``image_mime_type``).
+        images: Collected image entries (bytes present, or reference entries
+            with metadata only).
         source: The source name (file name or URL).
         source_bytes: Raw bytes of the ingested source file, used when the
             source itself is an image.
@@ -219,61 +271,57 @@ async def build_image_points(
     """
     is_image_source = (mimetypes.guess_type(source)[0] or "").startswith("image/")
 
-    if vectors == "empty":
-        # Empty-vector mode: the embedder is never resolved and ``embed_images``
-        # is never called. The image files are still saved (same deterministic
-        # names) and one point per image is built with ``vector={}`` so a later
-        # ``embedding`` phase can fill the vectors.
-        if is_image_source:
-            # Uploaded image files: single whole-image point (image_file = the
-            # source, no derived file); source_bytes preferred over the first
-            # parser crop, mirroring the embed mode.
-            whole_image = source_bytes if source_bytes is not None else (images[0]["image_bytes"] if images else None)
-            files_and_vectors = [(source, {})] if whole_image is not None else []
+    if is_image_source:
+        if source_bytes is not None:
+            whole_image = source_bytes
+        elif images:
+            whole_image = _entry_image_bytes(cat, source, chat_id, 0, images[0])
         else:
+            whole_image = None
+        if vectors == "empty":
+            files_and_vectors = [(source, {})] if whole_image is not None else []
+        elif whole_image is None:
             files_and_vectors = []
-            for idx, img in enumerate(images):
-                img_file = image_file_name(source, idx, img["image_mime_type"], img["image_bytes"])
-                await cat.save_file(img["image_bytes"], img["image_mime_type"], img_file, chat_id)
-                files_and_vectors.append((img_file, {}))
-    else:
-        embedder = await cat.lizard.embedder()
-
-        if is_image_source:
-            # Uploaded image files: the parser (hi_res) can split the file into
-            # sub-crops. Embed the source file itself as a single whole-image point
-            # (image_file = the source, no derived file) and ignore crops.
-            whole_image = source_bytes if source_bytes is not None else (images[0]["image_bytes"] if images else None)
-            embeds = await _run_in_ingestion_executor(cat, lambda: embedder.embed_images([whole_image])) if whole_image is not None else []
+        else:
+            embedder = await cat.lizard.embedder()
+            embeds = await _run_in_ingestion_executor(cat, lambda: embedder.embed_images([whole_image]))
             if embeds and embeds[0] is not None:
                 files_and_vectors = [(source, embeds[0])]
-            elif on_embed_failure == "keep_empty" and whole_image is not None:
-                # Failed whole-image embed: keep a single payload-only point
-                # (image_file = the source, vector={}) so a later embedding
-                # phase can retry it.
+            elif on_embed_failure == "keep_empty":
                 files_and_vectors = [(source, {})]
             else:
                 files_and_vectors = []
-        else:
-            image_vectors = await _run_in_ingestion_executor(
-                cat, lambda: embedder.embed_images([img["image_bytes"] for img in images])
+        whole_image = None
+    elif vectors == "empty":
+        files_and_vectors = []
+        for idx, img in enumerate(images):
+            data = _entry_image_bytes(cat, source, chat_id, idx, img)
+            mime_type = img.get("image_mime_type") or "image/jpeg"
+            img_file = image_file_name(source, idx, mime_type, data)
+            await cat.save_file(data, mime_type, img_file, chat_id)
+            files_and_vectors.append((img_file, {}))
+            data = None
+    else:
+        embedder = await cat.lizard.embedder()
+        files_and_vectors = []
+        for idx, img in enumerate(images):
+            data = _entry_image_bytes(cat, source, chat_id, idx, img)
+            mime_type = img.get("image_mime_type") or "image/jpeg"
+            embeds = await _run_in_ingestion_executor(
+                cat, lambda bytes_=data: embedder.embed_images([bytes_])
             )
-            files_and_vectors = []
-            for idx, (img, vector) in enumerate(zip(images, image_vectors)):
-                if vector is None:
-                    if on_embed_failure == "keep_empty":
-                        # A failed/skipped image embed (None placeholder) is
-                        # kept payload-only (file saved, vector={}) so a later
-                        # embedding phase can retry it.
-                        img_file = image_file_name(source, idx, img["image_mime_type"], img["image_bytes"])
-                        await cat.save_file(img["image_bytes"], img["image_mime_type"], img_file, chat_id)
-                        files_and_vectors.append((img_file, {}))
-                    # "drop" (default): the image is dropped entirely — neither
-                    # saved as a file nor stored as a point.
-                    continue
-                img_file = image_file_name(source, idx, img["image_mime_type"], img["image_bytes"])
-                await cat.save_file(img["image_bytes"], img["image_mime_type"], img_file, chat_id)
-                files_and_vectors.append((img_file, vector))
+            vector = embeds[0] if embeds else None
+            if vector is None:
+                if on_embed_failure == "keep_empty":
+                    img_file = image_file_name(source, idx, mime_type, data)
+                    await cat.save_file(data, mime_type, img_file, chat_id)
+                    files_and_vectors.append((img_file, {}))
+                data = None
+                continue
+            img_file = image_file_name(source, idx, mime_type, data)
+            await cat.save_file(data, mime_type, img_file, chat_id)
+            files_and_vectors.append((img_file, vector))
+            data = None
 
     return [
         PointStruct(
