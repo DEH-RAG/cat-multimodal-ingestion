@@ -45,6 +45,7 @@ the core-path semantics explicitly: ``vectors="embed", on_embed_failure="drop"``
 import os
 
 from cat import hook
+from cat.log import log
 from cat.looking_glass.models import AgenticWorkflowTask
 from cat.services.memory.models import PointStruct, VectorMemoryType
 
@@ -52,6 +53,7 @@ from .ingestion import (
     build_image_points,
     collect_document_images,
     delete_source_image_files,
+    delete_source_storage_images,
     is_multimodal_embedder_active,
     strip_image_payload,
 )
@@ -74,6 +76,28 @@ async def before_file_manager_file_delete(filename: str, scope: str, cat) -> Non
     if chat_id:
         path = os.path.join(path, chat_id)
     await delete_source_image_files(cat, collection_id, path, filename)
+
+
+@hook(priority=0)
+async def rabbithole_deletes_source_images(source: str, chat_id: str | None, cat) -> None:
+    """Remove the saved image files extracted for a source when its parsing artifacts are deleted.
+
+    Fired by the core ``delete_parsing_chunking`` (a reindex from a phase or a full
+    deletion): the images are extracted in that phase, so its delete owns them.
+    Removes the files referenced by any remaining image points (``delete_source_image_files``)
+    and then scans the agent/chat storage for orphaned derived image files matching the
+    source's naming pattern, so files are removed even when the points were already purged.
+    """
+    collection_id = str(VectorMemoryType.DECLARATIVE if chat_id is None else VectorMemoryType.EPISODIC)
+    path = cat.agent_key if chat_id is None else os.path.join(cat.agent_key, chat_id)
+    try:
+        await delete_source_image_files(cat, collection_id, path, source)
+    except Exception as e:  # noqa: BLE001 - file cleanup must still scan the storage
+        log.warning(f"Cannot remove the image points files of {source}: {e}")
+    try:
+        await delete_source_storage_images(cat, path, source)
+    except Exception as e:  # noqa: BLE001 - cleanup must never break the deletion
+        log.warning(f"Cannot scan the storage for the image files of {source}: {e}")
 
 
 @hook(priority=0)
