@@ -67,6 +67,75 @@ async def is_multimodal_embedder_active(cat) -> bool:
     return is_multimodal_embedder(embedder)
 
 
+def _valid_page_number(value) -> int | None:
+    """A valid 1-based ``page_number`` (int, not bool, >= 1), else ``None``."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return value
+    return None
+
+
+def _valid_page(value) -> int | None:
+    """A valid 0-based ``page`` normalized to 1-based (int, not bool, >= 0), else ``None``."""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value + 1
+    return None
+
+
+def _page_number_from_metadata(metadata) -> int | None:
+    """The 1-based page number of a metadata mapping (``page_number`` or 0-based ``page``)."""
+    if not isinstance(metadata, dict):
+        return None
+    page_number = _valid_page_number(metadata.get("page_number"))
+    if page_number is not None:
+        return page_number
+    return _valid_page(metadata.get("page"))
+
+
+def _entry_page_number(entry) -> int | None:
+    """The 1-based page number of an image entry (top-level or nested ``metadata``)."""
+    if not isinstance(entry, dict):
+        return None
+    nested = entry.get("metadata")
+    sources = [entry]
+    if isinstance(nested, dict):
+        sources.append(nested)
+    for source in sources:
+        page_number = _valid_page_number(source.get("page_number"))
+        if page_number is not None:
+            return page_number
+    for source in sources:
+        page = _valid_page(source.get("page"))
+        if page is not None:
+            return page
+    return None
+
+
+def _entry_slide(entry):
+    """The ``slide`` of an image entry (top-level or nested ``metadata``), or ``None``."""
+    if not isinstance(entry, dict):
+        return None
+    if entry.get("slide") is not None:
+        return entry["slide"]
+    nested = entry.get("metadata")
+    if isinstance(nested, dict) and nested.get("slide") is not None:
+        return nested["slide"]
+    return None
+
+
+def _image_page_metadata(entry) -> dict:
+    """The page metadata (``page_number``/``page_start``/``page_end`` and ``slide``) of one image entry."""
+    page = _entry_page_number(entry)
+    page_metadata: dict = {}
+    if page is not None:
+        page_metadata["page_number"] = page
+        page_metadata["page_start"] = page
+        page_metadata["page_end"] = page
+    slide = _entry_slide(entry)
+    if slide is not None:
+        page_metadata["slide"] = slide
+    return page_metadata
+
+
 def collect_document_images(docs: list[Document]) -> list[dict]:
     """Collect the images extracted by multimodal parsers from the parsed documents.
 
@@ -77,20 +146,33 @@ def collect_document_images(docs: list[Document]) -> list[dict]:
     returns one entry per image, carrying the raw bytes ready to be embedded and
     the base64 payload metadata.
 
+    Each entry also carries the page metadata of the document it was extracted
+    from: ``page_number`` (1-based, normalized from ``page_number`` or 0-based
+    ``page``) and ``slide`` when present. Documents without page information get
+    no page keys.
+
     Returns:
         A list of dicts with keys ``image_base64``, ``image_bytes`` and
-        ``image_mime_type`` (defaulting to ``image/jpeg``).
+        ``image_mime_type`` (defaulting to ``image/jpeg``), plus ``page_number``
+        and ``slide`` when the document carries them.
     """
     images: list[dict] = []
     for doc in docs:
-        image_base64 = doc.metadata.get("image_base64")
+        metadata = doc.metadata if isinstance(doc.metadata, dict) else {}
+        image_base64 = metadata.get("image_base64")
         if not image_base64:
             continue
-        images.append({
+        entry = {
             "image_base64": image_base64,
             "image_bytes": base64.b64decode(image_base64),
-            "image_mime_type": doc.metadata.get("image_mime_type", "image/jpeg"),
-        })
+            "image_mime_type": metadata.get("image_mime_type", "image/jpeg"),
+        }
+        page_number = _page_number_from_metadata(metadata)
+        if page_number is not None:
+            entry["page_number"] = page_number
+        if metadata.get("slide") is not None:
+            entry["slide"] = metadata["slide"]
+        images.append(entry)
     return images
 
 
@@ -243,6 +325,12 @@ async def build_image_points(
     its own one-image ``embed_images([bytes])`` call, saved as its derived
     ``image_file`` and released before the next one.
 
+    Each extracted image entry may carry page metadata (``page_number`` or
+    0-based ``page``, top-level or under ``metadata``, plus ``slide``). When a
+    page is known, the point metadata gets ``page_number``, ``page_start`` and
+    ``page_end`` (and ``slide`` when present); the actual page wins over custom
+    metadata. Whole-image sources get no page keys.
+
     Args:
         cat: The CheshireCat (agent-scoped) that owns the embedder and storage.
         images: Collected image entries (bytes present, or reference entries
@@ -279,16 +367,16 @@ async def build_image_points(
         else:
             whole_image = None
         if vectors == "empty":
-            files_and_vectors = [(source, {})] if whole_image is not None else []
+            files_and_vectors = [(source, {}, {})] if whole_image is not None else []
         elif whole_image is None:
             files_and_vectors = []
         else:
             embedder = await cat.lizard.embedder()
             embeds = await _run_in_ingestion_executor(cat, lambda: embedder.embed_images([whole_image]))
             if embeds and embeds[0] is not None:
-                files_and_vectors = [(source, embeds[0])]
+                files_and_vectors = [(source, embeds[0], {})]
             elif on_embed_failure == "keep_empty":
-                files_and_vectors = [(source, {})]
+                files_and_vectors = [(source, {}, {})]
             else:
                 files_and_vectors = []
         whole_image = None
@@ -299,7 +387,7 @@ async def build_image_points(
             mime_type = img.get("image_mime_type") or "image/jpeg"
             img_file = image_file_name(source, idx, mime_type, data)
             await cat.save_file(data, mime_type, img_file, chat_id)
-            files_and_vectors.append((img_file, {}))
+            files_and_vectors.append((img_file, {}, _image_page_metadata(img)))
             data = None
     else:
         embedder = await cat.lizard.embedder()
@@ -315,12 +403,12 @@ async def build_image_points(
                 if on_embed_failure == "keep_empty":
                     img_file = image_file_name(source, idx, mime_type, data)
                     await cat.save_file(data, mime_type, img_file, chat_id)
-                    files_and_vectors.append((img_file, {}))
+                    files_and_vectors.append((img_file, {}, _image_page_metadata(img)))
                 data = None
                 continue
             img_file = image_file_name(source, idx, mime_type, data)
             await cat.save_file(data, mime_type, img_file, chat_id)
-            files_and_vectors.append((img_file, vector))
+            files_and_vectors.append((img_file, vector, _image_page_metadata(img)))
             data = None
 
     return [
@@ -337,8 +425,9 @@ async def build_image_points(
                     "image": True,
                     "image_file": image_file,
                     **({"chat_id": chat_id} if chat_id else {}),
+                    **page_metadata,
                 },
             },
         )
-        for image_file, vector in files_and_vectors
+        for image_file, vector, page_metadata in files_and_vectors
     ]

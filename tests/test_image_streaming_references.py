@@ -117,6 +117,44 @@ async def test_build_image_points_reads_reference_images_one_at_a_time(
         assert "image_base64" not in metadata and "image_bytes" not in metadata
 
 
+async def test_streaming_image_point_propagates_page_number(
+    cheshire_cat, monkeypatch, tmp_path,
+):
+    files = _Files(tmp_path)
+    agent = cheshire_cat.agent_key
+    source = "doc.pdf"
+    img0 = b"\x89PNG\r\n\x1a\npage5"
+    _write_reference_chunks(files, agent, source, [(img0, "image/png")])
+    monkeypatch.setattr(cheshire_cat, "file_manager", files)
+
+    embedder = _SpyEmbedder()
+
+    async def fake_embedder():
+        return embedder
+
+    async def fake_save_file(file_bytes, content_type, source_name, chat_id=None):
+        return source_name
+
+    monkeypatch.setattr(cheshire_cat.lizard, "embedder", fake_embedder)
+    monkeypatch.setattr(cheshire_cat, "save_file", fake_save_file)
+
+    entries = [{
+        "image_mime_type": "image/png",
+        "metadata": {"page_number": 5, "slide": 3},
+    }]
+    points = await ingestion.build_image_points(
+        cheshire_cat, entries, source=source, source_bytes=None,
+        metadata={}, file_hash="hash", chat_id=None,
+    )
+
+    assert len(points) == 1
+    metadata = points[0].payload["metadata"]
+    assert metadata["page_number"] == 5
+    assert metadata["page_start"] == 5
+    assert metadata["page_end"] == 5
+    assert metadata["slide"] == 3
+
+
 async def test_build_image_points_empty_vectors_streams_reference_entries_without_embedding(
     cheshire_cat, monkeypatch, tmp_path,
 ):

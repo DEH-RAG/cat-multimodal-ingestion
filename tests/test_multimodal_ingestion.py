@@ -109,6 +109,38 @@ def test_collect_document_images_defaults_mime():
     assert images[0]["image_mime_type"] == "image/jpeg"
 
 
+def test_collect_document_images_carries_page_number():
+    docs = [
+        Document(
+            page_content="image on page 4",
+            metadata={"image_base64": "aGVsbG8=", "page_number": 4, "slide": 2},
+        ),
+        Document(
+            page_content="image on 0-based page 2",
+            metadata={"image_base64": "aGVsbG8=", "page": 2},
+        ),
+        Document(
+            page_content="image without page",
+            metadata={"image_base64": "aGVsbG8="},
+        ),
+        Document(
+            page_content="image with invalid page",
+            metadata={"image_base64": "aGVsbG8=", "page_number": True, "page": -1},
+        ),
+    ]
+
+    images = ingestion.collect_document_images(docs)
+
+    assert len(images) == 4
+    assert images[0]["image_bytes"] == b"hello"
+    assert images[0]["page_number"] == 4
+    assert images[0]["slide"] == 2
+    assert images[1]["page_number"] == 3
+    assert "page_number" not in images[2]
+    assert "slide" not in images[2]
+    assert "page_number" not in images[3]
+
+
 def test_strip_image_payload_removes_base64():
     docs = [
         Document(
@@ -218,6 +250,104 @@ async def test_build_image_points_embeds_and_stores_images(cheshire_cat, monkeyp
 
     # the image was saved as a file, not embedded in the point metadata
     assert saved_files == [(b"\x89PNG\r\n\x1a\n", "image/jpeg", image_file, None)]
+
+
+async def test_image_point_propagates_page_number(cheshire_cat, monkeypatch):
+    async def fake_embedder():
+        return FakeMultimodalEmbedder()
+
+    async def fake_save_file(file_bytes, content_type, source, chat_id=None):
+        return source
+
+    monkeypatch.setattr(cheshire_cat.lizard, "embedder", fake_embedder)
+    monkeypatch.setattr(cheshire_cat, "save_file", fake_save_file)
+
+    entry = {**_image_payload(b"IMG1"), "page_number": 4, "slide": 2}
+    image_points = await ingestion.build_image_points(
+        cheshire_cat, [entry],
+        source="doc.pdf", source_bytes=None,
+        metadata={"page_number": 1, "page_start": 1, "page_end": 1, "custom": "v"},
+        file_hash="hash", chat_id=None,
+    )
+
+    assert len(image_points) == 1
+    image_metadata = image_points[0].payload["metadata"]
+    assert image_metadata["page_number"] == 4
+    assert image_metadata["page_start"] == 4
+    assert image_metadata["page_end"] == 4
+    assert image_metadata["slide"] == 2
+    assert image_metadata["custom"] == "v"
+
+
+async def test_image_point_without_page_has_no_page_keys(cheshire_cat, monkeypatch):
+    async def fake_embedder():
+        return FakeMultimodalEmbedder()
+
+    async def fake_save_file(file_bytes, content_type, source, chat_id=None):
+        return source
+
+    monkeypatch.setattr(cheshire_cat.lizard, "embedder", fake_embedder)
+    monkeypatch.setattr(cheshire_cat, "save_file", fake_save_file)
+
+    image_points = await ingestion.build_image_points(
+        cheshire_cat, [_image_payload(b"IMG1")],
+        source="doc.pdf", source_bytes=None, metadata={}, file_hash="hash", chat_id=None,
+    )
+
+    assert len(image_points) == 1
+    image_metadata = image_points[0].payload["metadata"]
+    assert "page_number" not in image_metadata
+    assert "page_start" not in image_metadata
+    assert "page_end" not in image_metadata
+    assert "slide" not in image_metadata
+
+
+async def test_image_point_propagates_page_number_empty_vectors(cheshire_cat, monkeypatch):
+    async def fake_save_file(file_bytes, content_type, source, chat_id=None):
+        return source
+
+    monkeypatch.setattr(cheshire_cat.__class__, "lizard", None)
+    monkeypatch.setattr(cheshire_cat, "save_file", fake_save_file)
+
+    entry = {**_image_payload(b"IMG1"), "page": 2, "slide": 1}
+    image_points = await ingestion.build_image_points(
+        cheshire_cat, [entry],
+        source="doc.pdf", source_bytes=None, metadata={}, file_hash="hash", chat_id=None,
+        vectors="empty",
+    )
+
+    assert len(image_points) == 1
+    assert image_points[0].vector == {}
+    image_metadata = image_points[0].payload["metadata"]
+    assert image_metadata["page_number"] == 3
+    assert image_metadata["page_start"] == 3
+    assert image_metadata["page_end"] == 3
+    assert image_metadata["slide"] == 1
+
+
+async def test_image_source_does_not_get_page_keys(cheshire_cat, monkeypatch):
+    async def fake_embedder():
+        return FakeMultimodalEmbedder()
+
+    async def fake_save_file(file_bytes, content_type, source, chat_id=None):
+        return source
+
+    monkeypatch.setattr(cheshire_cat.lizard, "embedder", fake_embedder)
+    monkeypatch.setattr(cheshire_cat, "save_file", fake_save_file)
+
+    source_bytes = b"\xff\xd8\xff\xe0" + b"\x00" * 16
+    crops = [{**_image_payload(b"crop1"), "page_number": 4, "slide": 2}]
+    image_points = await ingestion.build_image_points(
+        cheshire_cat, crops,
+        source="photo.jpeg", source_bytes=source_bytes, metadata={}, file_hash=None, chat_id=None,
+    )
+
+    assert len(image_points) == 1
+    image_metadata = image_points[0].payload["metadata"]
+    assert "page_number" not in image_metadata
+    assert "page_start" not in image_metadata
+    assert "page_end" not in image_metadata
+    assert "slide" not in image_metadata
 
 
 async def test_build_image_points_uses_agent_embedder(cheshire_cat, monkeypatch):
